@@ -1,0 +1,1290 @@
+#!/usr/bin/env bash
+
+# Autonomous Turn-Based Agent — CLI
+
+# ---------------------------------------------------------------------------
+# Program variables
+# ---------------------------------------------------------------------------
+
+AGENT_VARS_PROG=$(basename "$0")
+AGENT_VARS_SVER="1.0.0"
+AGENT_VARS_HELP=0
+AGENT_VARS_CLI_CMD=""
+
+# ---------------------------------------------------------------------------
+# Path variables (overridable via environment)
+# ---------------------------------------------------------------------------
+
+AGENT_PATH_BASE=${AGENT_DIR:-$(pwd)}
+
+# ---------------------------------------------------------------------------
+# Configuration variables (overridable via environment)
+# ---------------------------------------------------------------------------
+
+AGENT_DELAY=${AGENT_DELAY:-0}
+AGENT_MAX_TURNS=${AGENT_MAX_TURNS:-0}
+AGENT_GOAL=${AGENT_GOAL:-}
+
+# ---------------------------------------------------------------------------
+# Utility functions
+# ---------------------------------------------------------------------------
+
+function agent_get_resolved_dir() {
+  local dir="${1:-$AGENT_PATH_BASE}"
+  dir="$(cd "$dir" 2>/dev/null && pwd)" || {
+    echo "Error: Cannot resolve directory: $1" >&2
+    return 1
+  }
+  echo "$dir"
+}
+
+function agent_get_slug() {
+  local name="$1"
+  local slug
+  slug="$(echo "$name" | tr '[:upper:]' '[:lower:]' | tr ' ' '-' | tr -cd 'a-z0-9-')"
+  if [ -z "$slug" ]; then
+    echo "Error: Invalid name: $name" >&2
+    return 1
+  fi
+  echo "$slug"
+  return 0
+}
+
+function agent_get_field() {
+  local file="$1" field="$2"
+  grep -m1 "^\- \*\*${field}:\*\*" "$file" 2>/dev/null | sed "s/.*\*\*${field}:\*\* //"
+}
+
+function agent_get_priority_rank() {
+  case "$1" in
+    high)   echo 0 ;;
+    normal) echo 1 ;;
+    low)    echo 2 ;;
+    *)      echo 1 ;;
+  esac
+}
+
+function agent_get_best_goal() {
+  local dir="$1"
+  local best_file="" best_prank=99 best_turns=-1
+
+  for gf in "$dir"/goals/*.md; do
+    [[ -f "$gf" ]] || continue
+    local state
+    state="$(agent_get_field "$gf" "state")"
+    [[ "$state" == "DONE" ]] && continue
+
+    local priority turn prank
+    priority="$(agent_get_field "$gf" "priority")"
+    turn="$(agent_get_field "$gf" "turn")"
+    prank="$(agent_get_priority_rank "$priority")"
+    turn="${turn:-0}"
+
+    if [[ $prank -lt $best_prank ]] || \
+       { [[ $prank -eq $best_prank ]] && [[ $turn -gt $best_turns ]]; }; then
+      best_prank=$prank
+      best_turns=$turn
+      best_file="$(basename "$gf")"
+    fi
+  done
+
+  if [ -z "$best_file" ]; then
+    return 1
+  fi
+  echo "$best_file"
+}
+
+function agent_get_all_goals_done() {
+  local dir="$1"
+  local has_goals=false
+  for gf in "$dir"/goals/*.md; do
+    [[ -f "$gf" ]] || continue
+    has_goals=true
+    local state
+    state="$(agent_get_field "$gf" "state")"
+    [[ "$state" != "DONE" ]] && return 1
+  done
+  $has_goals
+}
+
+function agent_get_domain_files() {
+  local dir="$1"
+  local files=()
+  while IFS= read -r line; do
+    line="${line#*Writes:}"
+    line="${line#*writes:}"
+    IFS=',' read -ra parts <<< "$line"
+    for part in "${parts[@]}"; do
+      part="$(echo "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | sed 's/[()]//g')"
+      [[ -z "$part" ]] && continue
+      [[ "$part" == *"status"* ]] && continue
+      [[ "$part" == *"feedback"* ]] && continue
+      for f in $dir/$part; do
+        [[ -f "$f" ]] && files+=("${f#$dir/}")
+      done
+    done
+  done < <(grep -i 'writes:' "$dir/OPERATIONS.md" 2>/dev/null)
+  printf '%s\n' "${files[@]}" | sort -u
+}
+
+function agent_get_goal_template() {
+  local name="$1"
+  local description="${2:-}"
+  local priority="${3:-normal}"
+  cat <<EOF
+# Goal: ${name}
+
+## Description
+${description}
+
+## Current State
+- **state:** INIT
+- **turn:** 0
+- **active_persona:** none
+- **priority:** ${priority}
+
+## Last Turn
+- **status:** pending
+- **timestamp:** N/A
+- **persona:** none
+- **action:** First turn has not yet executed
+- **transition:** none
+
+## Clarifications
+<!-- Timestamped owner messages, most recent first -->
+
+## Turn Log
+<!-- Most recent first. - Turn N: Persona -- Action summary -->
+EOF
+}
+
+function agent_get_input_for_name() {
+  local value="$1"
+  if [ -z "$value" ]; then
+    echo "Error: Name is required" >&2
+    return 1
+  fi
+  echo "$value"
+  return 0
+}
+
+function agent_get_input_for_priority() {
+  local value="$1"
+  if [ -z "$value" ]; then
+    echo "Error: Priority is required" >&2
+    return 1
+  fi
+  if [[ ! "$value" =~ ^(high|normal|low)$ ]]; then
+    echo "Error: Invalid priority: $value (use high, normal, or low)" >&2
+    return 1
+  fi
+  echo "$value"
+  return 0
+}
+
+function agent_get_input_for_message() {
+  local value="$1"
+  if [ -z "$value" ]; then
+    echo "Error: Message is required" >&2
+    return 1
+  fi
+  echo "$value"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Lock management
+# ---------------------------------------------------------------------------
+
+AGENT_VARS_LOCK_HELD=""
+
+function agent_set_lock_cleanup() {
+  if [[ -n "$AGENT_VARS_LOCK_HELD" ]]; then
+    rm -rf "$AGENT_PATH_LOCK"
+    AGENT_VARS_LOCK_HELD=""
+  fi
+}
+trap agent_set_lock_cleanup EXIT
+
+function agent_set_lock_acquire() {
+  local lockdir="$AGENT_PATH_LOCK"
+  if [[ -f "$lockdir" ]]; then
+    rm -f "$lockdir"
+  fi
+  if ! mkdir "$lockdir" 2>/dev/null; then
+    local lock_pid_file="$lockdir/pid"
+    if [[ -f "$lock_pid_file" ]]; then
+      local lock_pid
+      lock_pid="$(cat "$lock_pid_file")"
+      if ! kill -0 "$lock_pid" 2>/dev/null; then
+        rm -rf "$lockdir"
+        mkdir "$lockdir" 2>/dev/null || return 1
+      else
+        return 1
+      fi
+    else
+      rm -rf "$lockdir"
+      mkdir "$lockdir" 2>/dev/null || return 1
+    fi
+  fi
+  echo $$ > "$lockdir/pid"
+  AGENT_VARS_LOCK_HELD="1"
+  return 0
+}
+
+function agent_set_lock_release() {
+  rm -rf "$AGENT_PATH_LOCK"
+  AGENT_VARS_LOCK_HELD=""
+}
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+
+function agent_set_log() {
+  echo "$(date -u '+%Y-%m-%dT%H:%M:%SZ') — $*" >> "$AGENT_PATH_LOGS/turns.log"
+}
+
+# ---------------------------------------------------------------------------
+# Error handler
+# ---------------------------------------------------------------------------
+
+function agent_set_error_message() {
+  local message="$1"
+  local code=${2:-1}
+  local timestamp=$(date +"%Y-%m-%d %H:%M:%S")
+  echo "[$timestamp] ERROR ($AGENT_VARS_CLI_CMD): $message" >> "$AGENT_PATH_LOGS/errors.log"
+  echo "ERROR: $message" >&2
+  exit $code
+}
+
+# ---------------------------------------------------------------------------
+# Framework checks
+# ---------------------------------------------------------------------------
+
+function agent_get_framework_check() {
+  local dir="$1"
+  local missing=()
+  for f in CLAUDE.md OPERATIONS.md PHILOSOPHY.md; do
+    [[ -f "$dir/$f" ]] || missing+=("$f")
+  done
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    agent_set_error_message "Missing required files in $dir: ${missing[*]}"
+  fi
+}
+
+function agent_get_goals_dir_check() {
+  local dir="$1"
+  [[ -d "$dir/goals" ]] || agent_set_error_message "No goals/ directory in $dir. Create a goal first: $AGENT_VARS_PROG goal add NAME"
+}
+
+# ---------------------------------------------------------------------------
+# Command: version
+# ---------------------------------------------------------------------------
+
+function agent_cmd_version() {
+  echo "$AGENT_VARS_PROG $AGENT_VARS_SVER"
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Command: init
+# ---------------------------------------------------------------------------
+
+function agent_cmd_init() {
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+  mkdir -p "$dir" 2>/dev/null
+
+  if [[ -f "$dir/PHILOSOPHY.md" ]] && [[ -f "$dir/OPERATIONS.md" ]]; then
+    echo "WARN: PHILOSOPHY.md and OPERATIONS.md already exist in $dir" >&2
+    read -rp "Overwrite? [y/N] " ans
+    [[ "$ans" =~ ^[Yy] ]] || { echo "Aborted."; exit 0; }
+  fi
+
+  local script_dir
+  script_dir="$(cd "$(dirname "$0")" && pwd)"
+  if [[ ! -f "$dir/CLAUDE.md" ]] && [[ -f "$script_dir/CLAUDE.md" ]]; then
+    cp "$script_dir/CLAUDE.md" "$dir/CLAUDE.md"
+    echo "Copied CLAUDE.md bootloader to $dir"
+  fi
+
+  mkdir -p "$dir/goals" 2>/dev/null
+
+  local preprompt
+  preprompt=$(cat <<'PROMPT'
+You are helping set up a new autonomous turn-based AI agent project. Your job is to have a conversation with the user to understand their project, then generate two files.
+
+**Phase 1 — PHILOSOPHY.md**
+Ask about:
+- Who they are and what this project represents (Identity)
+- Core principles that guide decisions (Values)
+- How the agent should communicate — tone, style, audience (Voice)
+- Specific stances on relevant topics (Attitudes)
+- Hard constraints the agent must never violate (Boundaries)
+
+**Phase 2 — OPERATIONS.md**
+Ask about:
+- What personas (roles/identities) the agent should adopt
+- For each persona: what it does, what files it reads/writes
+- What states (workflow stages) exist
+- How personas map to states, and scheduling (single/round-robin/priority)
+- What triggers transitions between states
+
+After gathering enough information, write both files. Use the standard format with markdown headers and structured sections. Make PHILOSOPHY.md first-person from the owner's perspective. Make OPERATIONS.md a precise FSM definition.
+
+Start by greeting the user and asking about their project.
+PROMPT
+)
+
+  echo "Launching interactive setup..."
+  (cd "$dir" && claude "$preprompt")
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Command: run
+# ---------------------------------------------------------------------------
+
+function agent_cmd_run() {
+  local goal_name="$AGENT_GOAL"
+  local force=false
+  local loop=false
+  local delay="$AGENT_DELAY"
+  local max_turns="$AGENT_MAX_TURNS"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --goal)      goal_name="$2"; shift 2 ;;
+      --force)     force=true; shift ;;
+      --loop)      loop=true; shift ;;
+      --delay)     delay="$2"; shift 2 ;;
+      --max-turns) max_turns="$2"; shift 2 ;;
+      *)           agent_set_error_message "Unknown option: $1" ;;
+    esac
+  done
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+  agent_get_framework_check "$dir"
+  agent_get_goals_dir_check "$dir"
+
+  if [[ "$loop" == false ]]; then
+    agent_set_run_single_turn "$dir" "$goal_name" "$force"
+    exit $?
+  fi
+
+  # Loop mode
+  local consecutive_failures=0
+  local turn_count=0
+
+  if [[ -n "$goal_name" ]]; then
+    local slug
+    slug="$(agent_get_slug "$goal_name")" || agent_set_error_message "Invalid goal name"
+    if [[ -f "$dir/goals/${slug}.md" ]]; then
+      local last_turn
+      last_turn="$(agent_get_field "$dir/goals/${slug}.md" "turn")"
+      if [[ "$last_turn" -gt 0 ]] 2>/dev/null; then
+        turn_count=$last_turn
+        echo "Resuming from turn $turn_count"
+      fi
+    fi
+  fi
+
+  local claude_pid=""
+  _run_loop_cleanup() {
+    if [[ -n "$claude_pid" ]] && kill -0 "$claude_pid" 2>/dev/null; then
+      kill -TERM "$claude_pid" 2>/dev/null
+      wait "$claude_pid" 2>/dev/null
+    fi
+    agent_set_log "Run loop interrupted by signal"
+    exit 130
+  }
+  trap _run_loop_cleanup INT TERM
+
+  echo "Starting loop (delay=${delay}s, max_turns=${max_turns:-unlimited})..."
+
+  while true; do
+    if agent_get_all_goals_done "$dir"; then
+      echo "All goals are DONE."
+      agent_set_log "Loop exiting: all goals DONE"
+      exit 0
+    fi
+
+    if [[ "$max_turns" -gt 0 ]] && [[ "$turn_count" -ge "$max_turns" ]]; then
+      echo "Turn cap reached ($max_turns turns executed)."
+      agent_set_log "Loop exiting: turn cap reached ($max_turns)"
+      exit 0
+    fi
+
+    turn_count=$((turn_count + 1))
+    echo "--- Turn $turn_count ---"
+
+    agent_set_run_single_turn "$dir" "$goal_name" "$force"
+    local exit_code=$?
+
+    if [[ $exit_code -ne 0 ]]; then
+      consecutive_failures=$((consecutive_failures + 1))
+      echo "Turn failed (consecutive failures: $consecutive_failures/3)"
+      if [[ $consecutive_failures -ge 3 ]]; then
+        agent_set_error_message "3 consecutive turn failures — aborting loop"
+      fi
+    else
+      consecutive_failures=0
+    fi
+
+    if [[ "$delay" -gt 0 ]]; then
+      sleep "$delay"
+    fi
+  done
+}
+
+function agent_set_run_single_turn() {
+  local dir="$1" goal_name="$2" force="$3"
+
+  local goal_file
+  if [[ -n "$goal_name" ]]; then
+    local slug
+    slug="$(agent_get_slug "$goal_name")" || agent_set_error_message "Invalid goal name"
+    goal_file="${slug}.md"
+    [[ -f "$dir/goals/$goal_file" ]] || agent_set_error_message "Goal not found: goals/$goal_file"
+  else
+    goal_file="$(agent_get_best_goal "$dir")" || {
+      if agent_get_all_goals_done "$dir"; then
+        echo "All goals are DONE."
+        agent_set_log "All goals DONE — no action taken"
+        return 0
+      else
+        agent_set_error_message "No goals available."
+      fi
+    }
+  fi
+
+  local state
+  state="$(agent_get_field "$dir/goals/$goal_file" "state")"
+  if [[ "$state" == "DONE" ]] && [[ "$force" != true ]]; then
+    echo "Goal '$(basename "$goal_file" .md)' is DONE. Use --force to run anyway."
+    return 0
+  fi
+
+  echo "Running turn for goal: $(basename "$goal_file" .md)"
+
+  if ! agent_set_lock_acquire; then
+    agent_set_error_message "Another turn is already running (locked on .agent.lock)"
+  fi
+
+  local turn_output
+  turn_output=$(mktemp)
+
+  local prompt="Execute the next turn per the instructions in CLAUDE.md. The active goal file is: goals/${goal_file}"
+
+  (cd "$dir" && claude --print --dangerously-skip-permissions "$prompt") >"$turn_output" 2>&1
+  local exit_code=$?
+
+  agent_set_lock_release
+
+  if [[ $exit_code -eq 0 ]]; then
+    cat "$turn_output"
+    agent_set_log "Turn completed for goal $(basename "$goal_file" .md) (exit code: 0)"
+  else
+    cat "$turn_output" >&2
+    agent_set_log "Turn FAILED for goal $(basename "$goal_file" .md) (exit code: $exit_code)"
+  fi
+
+  rm -f "$turn_output"
+  return $exit_code
+}
+
+# ---------------------------------------------------------------------------
+# Command: start (daemon)
+# ---------------------------------------------------------------------------
+
+function agent_cmd_start() {
+  local delay="$AGENT_DELAY"
+  local max_turns="$AGENT_MAX_TURNS"
+  local goal_name="$AGENT_GOAL"
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --delay)     delay="$2"; shift 2 ;;
+      --max-turns) max_turns="$2"; shift 2 ;;
+      --goal)      goal_name="$2"; shift 2 ;;
+      *)           agent_set_error_message "Unknown option: $1" ;;
+    esac
+  done
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+  agent_get_framework_check "$dir"
+  agent_get_goals_dir_check "$dir"
+
+  if [[ -f "$AGENT_PATH_PID" ]]; then
+    local old_pid
+    old_pid="$(cat "$AGENT_PATH_PID")"
+    if kill -0 "$old_pid" 2>/dev/null; then
+      agent_set_error_message "Daemon already running (PID $old_pid). Use '$AGENT_VARS_PROG stop' first."
+    fi
+    rm -f "$AGENT_PATH_PID"
+  fi
+
+  echo "Starting daemon (delay=${delay}s, max_turns=${max_turns:-unlimited})..."
+
+  agent_set_daemon_loop "$dir" "$delay" "$max_turns" "$goal_name" &
+  local daemon_pid=$!
+  disown "$daemon_pid"
+
+  echo "$daemon_pid" > "$AGENT_PATH_PID"
+  echo "Daemon started (PID $daemon_pid). Logging to $AGENT_PATH_LOGS/turns.log"
+  exit 0
+}
+
+function agent_set_daemon_loop() {
+  local dir="$1" delay="$2" max_turns="$3" goal_name="$4"
+  local consecutive_failures=0 turn_count=0
+  local should_stop=false
+
+  exec >> "$AGENT_PATH_LOGS/turns.log" 2>&1
+
+  echo $$ > "$AGENT_PATH_PID"
+
+  _daemon_shutdown() {
+    should_stop=true
+    agent_set_log "Daemon received shutdown signal"
+    [[ -n "${sleep_pid:-}" ]] && kill "$sleep_pid" 2>/dev/null
+  }
+
+  _daemon_wake() {
+    agent_set_log "Daemon received wake signal (SIGUSR1)"
+    [[ -n "${sleep_pid:-}" ]] && kill "$sleep_pid" 2>/dev/null
+  }
+
+  trap _daemon_shutdown SIGTERM SIGINT
+  trap _daemon_wake SIGUSR1
+
+  agent_set_log "Daemon started (PID $$, delay=${delay}s, max_turns=${max_turns})"
+
+  while [[ "$should_stop" == false ]]; do
+    if [[ "$max_turns" -gt 0 ]] && [[ "$turn_count" -ge "$max_turns" ]]; then
+      agent_set_log "Daemon exiting: turn cap reached ($max_turns)"
+      break
+    fi
+
+    if agent_get_all_goals_done "$dir"; then
+      agent_set_log "Daemon exiting: all goals DONE"
+      break
+    fi
+
+    local goal_file
+    if [[ -n "$goal_name" ]]; then
+      local slug
+      slug="$(agent_get_slug "$goal_name")" || {
+        agent_set_log "Daemon exiting: invalid goal name"
+        break
+      }
+      goal_file="${slug}.md"
+      if [[ ! -f "$dir/goals/$goal_file" ]]; then
+        agent_set_log "Daemon exiting: goal file not found: goals/$goal_file"
+        break
+      fi
+      local gstate
+      gstate="$(agent_get_field "$dir/goals/$goal_file" "state")"
+      if [[ "$gstate" == "DONE" ]]; then
+        agent_set_log "Daemon exiting: targeted goal is DONE"
+        break
+      fi
+    else
+      goal_file="$(agent_get_best_goal "$dir")" || {
+        agent_set_log "Daemon exiting: no actionable goals"
+        break
+      }
+    fi
+
+    if ! agent_set_lock_acquire; then
+      agent_set_log "Daemon: lock held, skipping turn"
+    else
+      turn_count=$((turn_count + 1))
+      agent_set_log "Daemon: turn $turn_count for goal $(basename "$goal_file" .md)"
+
+      local prompt="Execute the next turn per the instructions in CLAUDE.md. The active goal file is: goals/${goal_file}"
+
+      if (cd "$dir" && claude --print --dangerously-skip-permissions "$prompt") 2>&1; then
+        consecutive_failures=0
+        agent_set_log "Daemon: turn $turn_count completed"
+      else
+        consecutive_failures=$((consecutive_failures + 1))
+        agent_set_log "Daemon: turn $turn_count FAILED (consecutive: $consecutive_failures/3)"
+        if [[ $consecutive_failures -ge 3 ]]; then
+          agent_set_log "Daemon exiting: 3 consecutive failures"
+          agent_set_lock_release
+          break
+        fi
+      fi
+
+      agent_set_lock_release
+    fi
+
+    [[ "$should_stop" == true ]] && break
+
+    sleep "$delay" &
+    sleep_pid=$!
+    wait "$sleep_pid" 2>/dev/null
+    sleep_pid=""
+  done
+
+  rm -f "$AGENT_PATH_PID"
+  agent_set_lock_release
+  agent_set_log "Daemon stopped (PID $$)"
+}
+
+# ---------------------------------------------------------------------------
+# Command: stop
+# ---------------------------------------------------------------------------
+
+function agent_cmd_stop() {
+  [[ -f "$AGENT_PATH_PID" ]] || agent_set_error_message "No daemon running (no .agent.pid)"
+
+  local pid
+  pid="$(cat "$AGENT_PATH_PID")"
+
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid"
+    echo "Sent SIGTERM to daemon (PID $pid)"
+    local i=0
+    while [[ $i -lt 10 ]] && kill -0 "$pid" 2>/dev/null; do
+      sleep 0.5
+      i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "WARN: Daemon still running after 5s. Sending SIGKILL." >&2
+      kill -9 "$pid" 2>/dev/null
+    fi
+    rm -f "$AGENT_PATH_PID"
+    echo "Daemon stopped."
+  else
+    rm -f "$AGENT_PATH_PID"
+    echo "Daemon was not running (stale PID file removed)."
+  fi
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Command: status
+# ---------------------------------------------------------------------------
+
+function agent_cmd_status() {
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+
+  echo "=== Daemon ==="
+  if [[ -f "$AGENT_PATH_PID" ]]; then
+    local pid
+    pid="$(cat "$AGENT_PATH_PID")"
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "Running (PID $pid)"
+    else
+      echo "Stopped (stale PID file)"
+    fi
+  else
+    echo "Stopped"
+  fi
+
+  echo ""
+
+  echo "=== Goals ==="
+  if [[ -d "$dir/goals" ]] && ls "$dir"/goals/*.md &>/dev/null; then
+    printf "%-20s %-10s %-8s %-6s %-10s\n" "GOAL" "STATE" "PRIORITY" "TURN" "LAST STATUS"
+    printf "%-20s %-10s %-8s %-6s %-10s\n" "----" "-----" "--------" "----" "-----------"
+    for gf in "$dir"/goals/*.md; do
+      [[ -f "$gf" ]] || continue
+      local slug state priority turn last_status
+      slug="$(basename "$gf" .md)"
+      state="$(agent_get_field "$gf" "state")"
+      priority="$(agent_get_field "$gf" "priority")"
+      turn="$(agent_get_field "$gf" "turn")"
+      last_status="$(agent_get_field "$gf" "status")"
+      printf "%-20s %-10s %-8s %-6s %-10s\n" "$slug" "${state:-?}" "${priority:-normal}" "${turn:-0}" "${last_status:-pending}"
+    done
+
+    if agent_get_all_goals_done "$dir"; then
+      echo ""
+      echo "All goals are DONE."
+    fi
+  else
+    echo "No goals found."
+  fi
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Command: kick (cron supervisor)
+# ---------------------------------------------------------------------------
+
+function agent_cmd_kick() {
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+  agent_get_framework_check "$dir"
+
+  if [[ -f "$AGENT_PATH_PID" ]]; then
+    local pid
+    pid="$(cat "$AGENT_PATH_PID")"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -USR1 "$pid" 2>/dev/null
+      agent_set_log "Kick: sent SIGUSR1 to daemon (PID $pid)"
+      exit 0
+    fi
+    rm -f "$AGENT_PATH_PID"
+    agent_set_log "Kick: removed stale PID file"
+  fi
+
+  agent_set_log "Kick: daemon not running, restarting"
+  agent_cmd_start
+}
+
+# ---------------------------------------------------------------------------
+# Command: goal
+# ---------------------------------------------------------------------------
+
+function agent_cmd_goal() {
+  if [ $# -eq 0 ]; then
+    agent_cmd_goal_list
+  elif [ "$1" == "init" ]; then
+    shift
+    agent_cmd_goal_init "$@"
+  elif [ "$1" == "add" ]; then
+    shift
+    agent_cmd_goal_add "$@"
+  elif [ "$1" == "list" ]; then
+    shift
+    agent_cmd_goal_list "$@"
+  elif [ "$1" == "remove" ]; then
+    shift
+    agent_cmd_goal_remove "$@"
+  else
+    agent_set_error_message "Unknown goal subcommand: $1. Run '$AGENT_VARS_PROG help goal'."
+  fi
+}
+
+function agent_cmd_goal_init() {
+  local name
+  name=$(agent_get_input_for_name "${1:-}") || agent_set_error_message "Usage: $AGENT_VARS_PROG goal init NAME"
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+  agent_get_framework_check "$dir"
+  mkdir -p "$dir/goals" 2>/dev/null
+
+  local slug
+  slug="$(agent_get_slug "$name")" || agent_set_error_message "Invalid goal name: $name"
+
+  if [[ -f "$dir/goals/${slug}.md" ]]; then
+    echo "WARN: Goal '$slug' already exists." >&2
+    read -rp "Overwrite? [y/N] " ans
+    [[ "$ans" =~ ^[Yy] ]] || { echo "Aborted."; exit 0; }
+  fi
+
+  local preprompt
+  preprompt=$(cat <<PROMPT
+You are helping define a new goal for an autonomous turn-based AI agent.
+
+The goal will be named: ${name}
+The goal file will be saved to: goals/${slug}.md
+
+Ask the user about:
+1. What this goal aims to accomplish (Description)
+2. Priority level: high, normal, or low
+3. Any initial clarifications or constraints
+
+After gathering enough information, write the goal file to goals/${slug}.md using this exact format:
+
+# Goal: <Human-Readable Name>
+
+## Description
+<What this goal aims to accomplish>
+
+## Current State
+- **state:** INIT
+- **turn:** 0
+- **active_persona:** none
+- **priority:** <high|normal|low>
+
+## Last Turn
+- **status:** pending
+- **timestamp:** N/A
+- **persona:** none
+- **action:** First turn has not yet executed
+- **transition:** none
+
+## Clarifications
+<!-- Timestamped owner messages, most recent first -->
+
+## Turn Log
+<!-- Most recent first. - Turn N: Persona -- Action summary -->
+
+Start by greeting the user and asking about the goal.
+PROMPT
+)
+
+  echo "Launching interactive goal setup for '$name'..."
+  (cd "$dir" && claude "$preprompt")
+  exit 0
+}
+
+function agent_cmd_goal_add() {
+  local name="" priority="normal" description="" spec_file=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --priority)    priority="$2"; shift 2 ;;
+      --description) description="$2"; shift 2 ;;
+      --spec)        spec_file="$2"; shift 2 ;;
+      -*)            agent_set_error_message "Unknown option: $1" ;;
+      *)
+        if [[ -z "$name" ]]; then
+          name="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  name=$(agent_get_input_for_name "$name") || agent_set_error_message "Usage: $AGENT_VARS_PROG goal add NAME [--priority P] [--description \"...\"] [--spec FILE]"
+  priority=$(agent_get_input_for_priority "$priority") || agent_set_error_message "Invalid priority"
+
+  if [[ -n "$spec_file" ]]; then
+    [[ -f "$spec_file" ]] || agent_set_error_message "Spec file not found: $spec_file"
+    description="$(cat "$spec_file")"
+  fi
+
+  [[ -n "$description" ]] || agent_set_error_message "Provide --description or --spec FILE"
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+
+  local slug
+  slug="$(agent_get_slug "$name")" || agent_set_error_message "Invalid goal name: $name"
+
+  mkdir -p "$dir/goals" 2>/dev/null
+
+  if [[ -f "$dir/goals/${slug}.md" ]]; then
+    agent_set_error_message "Goal '$slug' already exists. Remove it first or choose a different name."
+  fi
+
+  agent_get_goal_template "$name" "$description" "$priority" > "$dir/goals/${slug}.md"
+  echo "Created goal: $dir/goals/${slug}.md"
+  exit 0
+}
+
+function agent_cmd_goal_list() {
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+
+  if [[ ! -d "$dir/goals" ]] || ! ls "$dir"/goals/*.md &>/dev/null; then
+    echo "No goals found."
+    exit 0
+  fi
+
+  printf "%-20s %-10s %-8s %-6s\n" "GOAL" "STATE" "PRIORITY" "TURN"
+  printf "%-20s %-10s %-8s %-6s\n" "----" "-----" "--------" "----"
+
+  for gf in "$dir"/goals/*.md; do
+    [[ -f "$gf" ]] || continue
+    local slug state priority turn
+    slug="$(basename "$gf" .md)"
+    state="$(agent_get_field "$gf" "state")"
+    priority="$(agent_get_field "$gf" "priority")"
+    turn="$(agent_get_field "$gf" "turn")"
+    printf "%-20s %-10s %-8s %-6s\n" "$slug" "${state:-?}" "${priority:-normal}" "${turn:-0}"
+  done
+  exit 0
+}
+
+function agent_cmd_goal_remove() {
+  local name
+  name=$(agent_get_input_for_name "${1:-}") || agent_set_error_message "Usage: $AGENT_VARS_PROG goal remove NAME"
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+
+  local slug
+  slug="$(agent_get_slug "$name")" || agent_set_error_message "Invalid goal name: $name"
+  local goal_file="$dir/goals/${slug}.md"
+
+  [[ -f "$goal_file" ]] || agent_set_error_message "Goal not found: $goal_file"
+
+  rm "$goal_file"
+  echo "Removed goal: $slug"
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Command: clarify
+# ---------------------------------------------------------------------------
+
+function agent_cmd_clarify() {
+  local goal_name="" message="" spec_file=""
+
+  goal_name="${1:-}"
+  shift 2>/dev/null || true
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --spec) spec_file="$2"; shift 2 ;;
+      -*)     agent_set_error_message "Unknown option: $1" ;;
+      *)
+        if [[ -z "$message" ]]; then
+          message="$1"
+        fi
+        shift
+        ;;
+    esac
+  done
+
+  goal_name=$(agent_get_input_for_name "$goal_name") || agent_set_error_message "Usage: $AGENT_VARS_PROG clarify GOAL \"message\""
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+
+  if [[ -n "$spec_file" ]]; then
+    [[ -f "$spec_file" ]] || agent_set_error_message "Spec file not found: $spec_file"
+    message="$(cat "$spec_file")"
+  fi
+
+  message=$(agent_get_input_for_message "$message") || agent_set_error_message "Provide a message or --spec FILE"
+
+  local slug
+  slug="$(agent_get_slug "$goal_name")" || agent_set_error_message "Invalid goal name"
+  local goal_file="$dir/goals/${slug}.md"
+  [[ -f "$goal_file" ]] || agent_set_error_message "Goal not found: goals/${slug}.md"
+
+  local timestamp
+  timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+  local temp
+  temp="$(mktemp)"
+  local in_clarifications=false inserted=false
+
+  while IFS= read -r line; do
+    echo "$line" >> "$temp"
+    if [[ "$line" == "## Clarifications" ]]; then
+      in_clarifications=true
+    elif $in_clarifications && ! $inserted; then
+      if [[ "$line" == *"<!--"*"-->"* ]] || [[ -z "$line" ]]; then
+        if [[ "$line" == *"-->"* ]] || { [[ -z "$line" ]] && $in_clarifications; }; then
+          echo "" >> "$temp"
+          echo "- **[$timestamp]** $message" >> "$temp"
+          inserted=true
+        fi
+      elif [[ "$line" == "## "* ]] && [[ "$line" != "## Clarifications" ]]; then
+        sed -i '' '$d' "$temp"
+        echo "" >> "$temp"
+        echo "- **[$timestamp]** $message" >> "$temp"
+        echo "" >> "$temp"
+        echo "$line" >> "$temp"
+        inserted=true
+        in_clarifications=false
+      fi
+    fi
+  done < "$goal_file"
+
+  mv "$temp" "$goal_file"
+  echo "Added clarification to goal '$slug'"
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Command: context
+# ---------------------------------------------------------------------------
+
+function agent_cmd_context() {
+  if [ $# -eq 0 ]; then
+    agent_cmd_context_list
+  elif [ "$1" == "save" ]; then
+    shift
+    agent_cmd_context_save "$@"
+  elif [ "$1" == "restore" ]; then
+    shift
+    agent_cmd_context_restore "$@"
+  elif [ "$1" == "list" ]; then
+    shift
+    agent_cmd_context_list "$@"
+  else
+    agent_set_error_message "Unknown context subcommand: $1. Run '$AGENT_VARS_PROG help context'."
+  fi
+}
+
+function agent_set_context_save() {
+  local name="$1"
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+  agent_get_goals_dir_check "$dir"
+
+  local ctx_dir="$AGENT_PATH_CONTEXTS/$name"
+  [[ -d "$ctx_dir" ]] && agent_set_error_message "Context '$name' already exists. Remove it first or choose a different name."
+
+  mkdir -p "$ctx_dir/goals" "$ctx_dir/domain" 2>/dev/null
+
+  cp "$dir"/goals/*.md "$ctx_dir/goals/" 2>/dev/null
+
+  local domain_files
+  domain_files="$(agent_get_domain_files "$dir")"
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    [[ -f "$dir/$f" ]] || continue
+    mkdir -p "$ctx_dir/domain/$(dirname "$f")" 2>/dev/null
+    cp "$dir/$f" "$ctx_dir/domain/$f"
+  done <<< "$domain_files"
+
+  local timestamp
+  timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+  {
+    echo "# Context: $name"
+    echo ""
+    echo "- **saved:** $timestamp"
+    echo ""
+    echo "## Goal States"
+    echo ""
+    for gf in "$ctx_dir"/goals/*.md; do
+      [[ -f "$gf" ]] || continue
+      local slug state turn
+      slug="$(basename "$gf" .md)"
+      state="$(agent_get_field "$gf" "state")"
+      turn="$(agent_get_field "$gf" "turn")"
+      echo "- $slug: $state (turn $turn)"
+    done
+    echo ""
+    echo "## Files"
+    echo ""
+    echo "### Goals"
+    for gf in "$ctx_dir"/goals/*.md; do
+      [[ -f "$gf" ]] || continue
+      echo "- goals/$(basename "$gf")"
+    done
+    echo ""
+    echo "### Domain"
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      echo "- $f"
+    done <<< "$domain_files"
+  } > "$ctx_dir/manifest.md"
+
+  echo "Context saved: $ctx_dir"
+}
+
+function agent_cmd_context_save() {
+  local name
+  name=$(agent_get_input_for_name "${1:-}") || agent_set_error_message "Usage: $AGENT_VARS_PROG context save NAME"
+  agent_set_context_save "$name"
+  exit 0
+}
+
+function agent_cmd_context_restore() {
+  local name
+  name=$(agent_get_input_for_name "${1:-}") || agent_set_error_message "Usage: $AGENT_VARS_PROG context restore NAME"
+
+  local dir
+  dir="$(agent_get_resolved_dir "$AGENT_PATH_BASE")" || agent_set_error_message "Cannot resolve directory: $AGENT_PATH_BASE"
+
+  local ctx_dir="$AGENT_PATH_CONTEXTS/$name"
+  [[ -d "$ctx_dir" ]] || agent_set_error_message "Context not found: $ctx_dir"
+
+  local autosave_name="_autosave-before-restore"
+  if [[ -d "$dir/goals" ]] && ls "$dir"/goals/*.md &>/dev/null; then
+    rm -rf "$AGENT_PATH_CONTEXTS/$autosave_name"
+    agent_set_context_save "$autosave_name" 2>/dev/null || true
+    echo "Auto-saved current state as '$autosave_name'"
+  fi
+
+  if [[ -d "$ctx_dir/goals" ]]; then
+    mkdir -p "$dir/goals" 2>/dev/null
+    rm -f "$dir"/goals/*.md
+    cp "$ctx_dir"/goals/*.md "$dir/goals/" 2>/dev/null
+  fi
+
+  if [[ -d "$ctx_dir/domain" ]]; then
+    (cd "$ctx_dir/domain" && find . -type f) | while IFS= read -r f; do
+      f="${f#./}"
+      mkdir -p "$dir/$(dirname "$f")" 2>/dev/null
+      cp "$ctx_dir/domain/$f" "$dir/$f"
+    done
+  fi
+
+  echo "Context restored: $name"
+  exit 0
+}
+
+function agent_cmd_context_list() {
+  if [[ ! -d "$AGENT_PATH_CONTEXTS" ]]; then
+    echo "No saved contexts."
+    exit 0
+  fi
+
+  local found=false
+  for ctx in "$AGENT_PATH_CONTEXTS"/*/; do
+    [[ -d "$ctx" ]] || continue
+    found=true
+    local ctx_name
+    ctx_name="$(basename "$ctx")"
+    local saved=""
+    if [[ -f "$ctx/manifest.md" ]]; then
+      saved="$(grep -m1 '^\- \*\*saved:\*\*' "$ctx/manifest.md" | sed 's/.*\*\*saved:\*\* //')"
+    fi
+    printf "%-30s %s\n" "$ctx_name" "${saved:-unknown}"
+  done
+
+  if ! $found; then
+    echo "No saved contexts."
+  fi
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Help
+# ---------------------------------------------------------------------------
+
+function agent_cmd_get_help() {
+  cat << EOF
+Usage: $AGENT_VARS_PROG [COMMAND] [ARGS...]
+
+Autonomous Turn-Based Agent — CLI for managing goals, turns, and daemon execution.
+See '$AGENT_VARS_PROG help' for a list of commands.
+EOF
+  [[ $AGENT_VARS_HELP -gt 0 ]] && cat << EOF
+
+Environment Variables:
+  AGENT_DIR            Project directory (default: current directory)
+  AGENT_DELAY          Seconds between turns (default: 0)
+  AGENT_MAX_TURNS      Stop after N turns (default: 0 = unlimited)
+  AGENT_GOAL           Target a specific goal by name
+
+Commands:
+  init                 Interactive project setup (PHILOSOPHY.md + OPERATIONS.md).
+                       Example:
+                         $AGENT_VARS_PROG init
+
+  run                  Execute turn(s) in the foreground.
+                       Examples:
+                         $AGENT_VARS_PROG run
+                         $AGENT_VARS_PROG run --goal my-goal --loop --delay 10
+
+  start                Start the background daemon.
+                       Examples:
+                         $AGENT_VARS_PROG start
+                         $AGENT_VARS_PROG start --delay 30 --max-turns 100
+
+  stop                 Stop the running daemon.
+                       Example:
+                         $AGENT_VARS_PROG stop
+
+  status               Show daemon status and goal summary.
+                       Example:
+                         $AGENT_VARS_PROG status
+
+  kick                 Cron supervisor: wake or restart the daemon.
+                       Example:
+                         $AGENT_VARS_PROG kick
+
+  goal                 Manage goals (init, add, list, remove).
+                       Examples:
+                         $AGENT_VARS_PROG goal
+                         $AGENT_VARS_PROG goal init "My Goal"
+                         $AGENT_VARS_PROG goal add "My Goal" --priority high --description "..."
+                         $AGENT_VARS_PROG goal add "My Goal" --spec spec.md
+                         $AGENT_VARS_PROG goal list
+                         $AGENT_VARS_PROG goal remove my-goal
+
+  clarify GOAL "text"  Add a timestamped clarification to a goal.
+                       Examples:
+                         $AGENT_VARS_PROG clarify my-goal "Focus on chapter 3"
+                         $AGENT_VARS_PROG clarify my-goal --spec notes.md
+
+  context              Manage context snapshots (save, restore, list).
+                       Examples:
+                         $AGENT_VARS_PROG context
+                         $AGENT_VARS_PROG context save checkpoint-1
+                         $AGENT_VARS_PROG context restore checkpoint-1
+                         $AGENT_VARS_PROG context list
+
+  help                 Show this help message.
+                       Example:
+                         $AGENT_VARS_PROG help
+
+  version              Show version.
+                       Example:
+                         $AGENT_VARS_PROG version
+
+This is "$AGENT_VARS_PROG" version $AGENT_VARS_SVER. Copyright $(date +%Y). All rights reserved.
+EOF
+  exit 1
+}
+
+# ---------------------------------------------------------------------------
+# Startup logic
+# ---------------------------------------------------------------------------
+
+AGENT_PATH_BASE=$(agent_get_resolved_dir "$AGENT_PATH_BASE") || exit 1
+AGENT_PATH_GOALS=${AGENT_PATH_GOALS:-$AGENT_PATH_BASE/goals}
+AGENT_PATH_CONTEXTS=${AGENT_PATH_CONTEXTS:-$AGENT_PATH_BASE/contexts}
+AGENT_PATH_LOGS=${AGENT_PATH_LOGS:-$AGENT_PATH_BASE}
+AGENT_PATH_LOCK=${AGENT_PATH_LOCK:-$AGENT_PATH_BASE/.agent.lock}
+AGENT_PATH_PID=${AGENT_PATH_PID:-$AGENT_PATH_BASE/.agent.pid}
+
+# ---------------------------------------------------------------------------
+# Dispatch logic
+# ---------------------------------------------------------------------------
+
+if [ $# -eq 0 ]; then
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG help"
+  agent_cmd_get_help
+elif [ "$1" == "init" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG init"
+  agent_cmd_init "$@"
+elif [ "$1" == "run" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG run"
+  agent_cmd_run "$@"
+elif [ "$1" == "start" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG start"
+  agent_cmd_start "$@"
+elif [ "$1" == "stop" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG stop"
+  agent_cmd_stop "$@"
+elif [ "$1" == "status" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG status"
+  agent_cmd_status "$@"
+elif [ "$1" == "kick" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG kick"
+  agent_cmd_kick "$@"
+elif [ "$1" == "goal" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG goal"
+  agent_cmd_goal "$@"
+elif [ "$1" == "clarify" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG clarify"
+  agent_cmd_clarify "$@"
+elif [ "$1" == "context" ]; then
+  shift
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG context"
+  agent_cmd_context "$@"
+elif [ "$1" == "help" ]; then
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG help"
+  AGENT_VARS_HELP=1
+  agent_cmd_get_help
+elif [ "$1" == "version" ] || [ "$1" == "--version" ]; then
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG version"
+  agent_cmd_version
+elif [ "$1" == "-h" ] || [ "$1" == "--help" ]; then
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG help"
+  AGENT_VARS_HELP=1
+  agent_cmd_get_help
+else
+  AGENT_VARS_CLI_CMD="$AGENT_VARS_PROG help"
+  AGENT_VARS_HELP=1
+  agent_cmd_get_help
+fi
